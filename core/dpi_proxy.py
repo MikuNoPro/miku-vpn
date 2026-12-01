@@ -11,6 +11,7 @@ Speed & Latency Optimizations:
 from __future__ import annotations
 
 import asyncio
+import base64
 import socket
 import struct
 import threading
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
 from core.config import AppConfig
+from core.country_servers import CountryRelay
 from core.doh import DoHResolver
 
 RELAY_CHUNK_SIZE = 65536
@@ -127,6 +129,21 @@ class DPIBypassProxy:
         self._last_up = 0
         self._last_down = 0
 
+        # Active upstream country relay pool (empty = Direct VN DPI Bypass)
+        self._upstream_relays: List[CountryRelay] = []
+        self._active_relay_idx: int = 0
+
+    def set_upstream_relays(self, relays: List[CountryRelay]) -> None:
+        """Set verified upstream relays for foreign country IP routing (empty = Direct VN)."""
+        self._upstream_relays = list(relays)
+        self._active_relay_idx = 0
+
+    @property
+    def active_relay(self) -> Optional[CountryRelay]:
+        if not self._upstream_relays:
+            return None
+        return self._upstream_relays[self._active_relay_idx % len(self._upstream_relays)]
+
     @property
     def is_running(self) -> bool:
         return self._running
@@ -143,6 +160,9 @@ class DPIBypassProxy:
         self.doh.set_provider(config.doh_provider)
 
     def should_dpi_bypass(self, host: str) -> bool:
+        # When tunneling via a foreign country relay, traffic exits from that country directly
+        if self._upstream_relays:
+            return False
         if not self.config.dpi_fragment_enabled:
             return False
         if self.config.proxy_scope == "global_proxy":
@@ -322,10 +342,166 @@ class DPIBypassProxy:
             self.stats.active_connections = max(0, self.stats.active_connections - 1)
             writer.close()
 
+    async def _open_via_relay(
+        self, relay: CountryRelay, target_host: str, target_port: int
+    ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, str]:
+        """Establish a low-latency tunnel to target_host:target_port through a CountryRelay."""
+        r, w = await asyncio.wait_for(
+            asyncio.open_connection(relay.host, relay.port), timeout=2.5
+        )
+        _tune_socket(w.get_extra_info("socket"))
+        try:
+            if relay.protocol == "socks5":
+                if relay.username:
+                    w.write(b"\x05\x02\x00\x02")
+                else:
+                    w.write(b"\x05\x01\x00")
+                await w.drain()
+                rep = await asyncio.wait_for(r.readexactly(2), timeout=2.5)
+                if rep[0] != 5 or rep[1] == 0xFF:
+                    raise ConnectionError("SOCKS5 relay rejected auth")
+                if rep[1] == 2:
+                    u = relay.username.encode("utf-8")
+                    pw = relay.password.encode("utf-8")
+                    w.write(bytes([1, len(u)]) + u + bytes([len(pw)]) + pw)
+                    await w.drain()
+                    auth_rep = await asyncio.wait_for(r.readexactly(2), timeout=2.5)
+                    if auth_rep[1] != 0:
+                        raise ConnectionError("SOCKS5 relay auth failed")
+
+                host_b = target_host.encode("utf-8")
+                req = (
+                    b"\x05\x01\x00\x03"
+                    + bytes([len(host_b)])
+                    + host_b
+                    + struct.pack("!H", target_port)
+                )
+                w.write(req)
+                await w.drain()
+                head = await asyncio.wait_for(r.readexactly(4), timeout=3.0)
+                if head[1] != 0:
+                    raise ConnectionError(f"SOCKS5 relay connect error {head[1]}")
+                atyp = head[3]
+                if atyp == 1:
+                    await r.readexactly(6)
+                elif atyp == 3:
+                    ln = (await r.readexactly(1))[0]
+                    await r.readexactly(ln + 2)
+                elif atyp == 4:
+                    await r.readexactly(18)
+            else:
+                auth_hdr = ""
+                if relay.username:
+                    tok = base64.b64encode(
+                        f"{relay.username}:{relay.password}".encode("utf-8")
+                    ).decode("ascii")
+                    auth_hdr = f"Proxy-Authorization: Basic {tok}\r\n"
+                req = (
+                    f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
+                    f"Host: {target_host}:{target_port}\r\n"
+                    f"{auth_hdr}"
+                    "Proxy-Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                w.write(req)
+                await w.drain()
+                resp = b""
+                while b"\r\n\r\n" not in resp and len(resp) < 4096:
+                    chunk = await asyncio.wait_for(r.read(1024), timeout=3.0)
+                    if not chunk:
+                        break
+                    resp += chunk
+                first = resp.split(b"\r\n", 1)[0]
+                if b" 200" not in first:
+                    raise ConnectionError(f"HTTP relay rejected CONNECT: {first!r}")
+            return r, w, f"{relay.country_code}:{relay.host}"
+        except Exception:
+            w.close()
+            raise
+
+    async def _connect_via_hedged_relays(
+        self, host: str, port: int
+    ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, str]:
+        """Hedged Parallel Relay Racing: races fastest relay + staggered backup (300ms) for instant failover."""
+        relays = self._upstream_relays
+        total = len(relays)
+        if total == 1:
+            return await self._open_via_relay(relays[0], host, port)
+
+        # Pick top 3 relays ordered by active index and lowest failures
+        ordered = [relays[(self._active_relay_idx + i) % total] for i in range(min(3, total))]
+
+        async def attempt(idx_in_ordered: int, relay: CountryRelay, delay_s: float):
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
+            t0 = time.perf_counter()
+            res = await self._open_via_relay(relay, host, port)
+            rtt = round((time.perf_counter() - t0) * 1000.0, 1)
+            relay.ping_ms = rtt if relay.ping_ms is None else round(relay.ping_ms * 0.6 + rtt * 0.4, 1)
+            relay.failures = 0
+            return idx_in_ordered, relay, res
+
+        # Stagger backup attempts by 300ms and 650ms so healthy primary wins without extra load,
+        # while stalled primary is immediately overtaken!
+        delays = [0.0, 0.30, 0.65]
+        tasks = [
+            asyncio.create_task(attempt(i, r, delays[i]))
+            for i, r in enumerate(ordered)
+        ]
+
+        winner = None
+        last_err: Optional[Exception] = None
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, timeout=4.0, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    break
+                for t in done:
+                    if t.cancelled():
+                        continue
+                    exc = t.exception()
+                    if exc is None:
+                        winner = t.result()
+                        break
+                    last_err = exc
+                if winner is not None:
+                    break
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+                elif not t.cancelled() and t.exception() is None:
+                    res_tuple = t.result()
+                    if winner is None or res_tuple is not winner:
+                        try:
+                            res_tuple[2][1].close()
+                        except Exception:
+                            pass
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        if winner is None:
+            # Rotate away from failing primary
+            ordered[0].failures += 1
+            self._active_relay_idx = (self._active_relay_idx + 1) % total
+            raise ConnectionError(f"Máy chủ quốc gia tạm quá tải: {last_err}")
+
+        _, win_relay, conn_tuple = winner
+        # Promote winning fastest relay to primary!
+        try:
+            self._active_relay_idx = relays.index(win_relay)
+        except ValueError:
+            pass
+        return conn_tuple
+
     async def _connect_upstream(
         self, host: str, port: int
     ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, str]:
-        """Connect to the fastest IP for host using cached winner or Multi-IP Racing."""
+        """Connect either via Hedged Country Relay Racing or Direct Multi-IP Racing."""
+        if self._upstream_relays:
+            return await self._connect_via_hedged_relays(host, port)
+
         best_ip = self.doh.get_best_ip(host)
         if best_ip:
             try:
@@ -430,10 +606,10 @@ class DPIBypassProxy:
 
         t1 = asyncio.create_task(client_to_remote())
         t2 = asyncio.create_task(remote_to_client())
-        _, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*done, *pending, return_exceptions=True)
 
     async def _handle_http(
         self,

@@ -103,20 +103,20 @@ def get_active_adapter_name() -> str:
 
 def get_adapter_dns(adapter_name: str) -> str:
     if not adapter_name:
-        return "Chưa xác định"
+        return "Unknown"
     ps = (
         f"(Get-DnsClientServerAddress -InterfaceAlias '{adapter_name}' -AddressFamily IPv4 "
         "-ErrorAction SilentlyContinue).ServerAddresses -join ', '"
     )
     code, out = _run_cmd(["powershell", "-NoProfile", "-Command", ps], timeout=6)
-    return out.strip() if code == 0 and out.strip() else "Tự động (ISP/DHCP)"
+    return out.strip() if code == 0 and out.strip() else "Automatic (ISP/DHCP)"
 
 
 def get_active_power_plan() -> str:
     code, out = _run_cmd(["powercfg", "/getactivescheme"], timeout=5)
     if code == 0 and "(" in out and ")" in out:
         return out.split("(", 1)[1].rsplit(")", 1)[0].strip()
-    return "Mặc định"
+    return "Default"
 
 
 def check_optimization_status() -> OptimizationStatus:
@@ -169,22 +169,20 @@ def check_optimization_status() -> OptimizationStatus:
 def apply_low_latency_tcp_tweaks() -> Tuple[bool, List[str]]:
     """Disable Nagle's Algorithm, disable Network Throttling, optimize TCP stack (Admin)."""
     if not is_admin():
-        return False, ["Cần quyền Administrator để áp dụng tối ưu TCP/Nagle hệ thống."]
+        return False, ["Administrator privileges are required for system TCP/Nagle tweaks."]
 
     logs: List[str] = []
 
-    # 1. Disable Windows Multimedia Network Throttling & improve responsiveness
     try:
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE, MM_PROFILE_PATH, 0, winreg.KEY_SET_VALUE
         ) as k:
             winreg.SetValueEx(k, "NetworkThrottlingIndex", 0, winreg.REG_DWORD, 0xFFFFFFFF)
             winreg.SetValueEx(k, "SystemResponsiveness", 0, winreg.REG_DWORD, 0)
-        logs.append("✓ Đã tắt NetworkThrottlingIndex (chống nghẽn gói tin khi chơi game).")
+        logs.append("✓ Disabled NetworkThrottlingIndex (prevents gaming packet throttling).")
     except Exception as exc:
-        logs.append(f"⚠ Không thể sửa NetworkThrottlingIndex: {exc}")
+        logs.append(f"⚠ Could not update NetworkThrottlingIndex: {exc}")
 
-    # 2. Disable Nagle's Algorithm on active IPv4 interfaces
     updated_ifaces = 0
     try:
         with winreg.OpenKey(
@@ -198,7 +196,6 @@ def apply_low_latency_tcp_tweaks() -> Tuple[bool, List[str]]:
                     with winreg.OpenKey(
                         root, sub_name, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
                     ) as sk:
-                        # Only apply to interfaces that have an IP or DHCP IP assigned
                         has_ip = False
                         for key_name in ("DhcpIPAddress", "IPAddress"):
                             try:
@@ -214,34 +211,32 @@ def apply_low_latency_tcp_tweaks() -> Tuple[bool, List[str]]:
                             updated_ifaces += 1
                 except OSError:
                     break
-        logs.append(f"✓ Đã tắt thuật toán Nagle (TCPNoDelay=1) trên {updated_ifaces} card mạng.")
+        logs.append(f"✓ Disabled Nagle's Algorithm (TCPNoDelay=1) on {updated_ifaces} adapter(s).")
     except Exception as exc:
-        logs.append(f"⚠ Không thể tối ưu Nagle: {exc}")
+        logs.append(f"⚠ Could not optimize Nagle: {exc}")
 
-    # 3. Optimize Windows TCP Global settings for fast game loading & low jitter
     cmds = [
         (["netsh", "int", "tcp", "set", "global", "autotuninglevel=normal"], "TCP Auto-Tuning = Normal"),
         (["netsh", "int", "tcp", "set", "global", "rss=enabled"], "Receive Side Scaling (RSS) = Enabled"),
-        (["netsh", "int", "tcp", "set", "global", "ecncapability=disabled"], "ECN = Disabled (giảm giật gói)"),
+        (["netsh", "int", "tcp", "set", "global", "ecncapability=disabled"], "ECN = Disabled (lower jitter)"),
     ]
     for cmd, label in cmds:
         code, _ = _run_cmd(cmd)
         if code == 0:
             logs.append(f"✓ {label}")
 
-    # 4. Flush DNS + ARP cache
     _run_cmd(["ipconfig", "/flushdns"])
-    logs.append("✓ Đã xóa cache DNS hệ thống.")
+    logs.append("✓ Flushed Windows DNS cache.")
     return True, logs
 
 
 def set_fast_gaming_dns(primary: str = "1.1.1.1", secondary: str = "8.8.8.8") -> Tuple[bool, str]:
     """Set ultra-fast IPv4 gaming DNS (Cloudflare + Google) on active Windows adapter."""
     if not is_admin():
-        return False, "Cần quyền Administrator để đổi DNS card mạng Windows."
+        return False, "Administrator privileges are required to change Windows adapter DNS."
     adapter = get_active_adapter_name()
     if not adapter:
-        return False, "Không tìm thấy card mạng đang hoạt động."
+        return False, "No active network adapter detected."
 
     c1, out1 = _run_cmd(
         ["netsh", "interface", "ipv4", "set", "dnsservers", f"name={adapter}", "static", primary, "primary"]
@@ -251,14 +246,14 @@ def set_fast_gaming_dns(primary: str = "1.1.1.1", secondary: str = "8.8.8.8") ->
     )
     _run_cmd(["ipconfig", "/flushdns"])
     if c1 == 0:
-        return True, f"Đã đặt DNS Gaming ({primary}, {secondary}) cho '{adapter}'."
-    return False, f"Lỗi đặt DNS: {out1}"
+        return True, f"Applied Gaming DNS ({primary}, {secondary}) on '{adapter}'."
+    return False, f"Failed to set DNS: {out1}"
 
 
 def restore_network_defaults() -> Tuple[bool, List[str]]:
     """Revert Windows TCP/Nagle/DNS tweaks safely back to Windows defaults."""
     if not is_admin():
-        return False, ["Cần quyền Administrator để khôi phục cài đặt mạng hệ thống."]
+        return False, ["Administrator privileges are required to restore network defaults."]
     logs: List[str] = []
 
     try:
@@ -267,7 +262,7 @@ def restore_network_defaults() -> Tuple[bool, List[str]]:
         ) as k:
             winreg.SetValueEx(k, "NetworkThrottlingIndex", 0, winreg.REG_DWORD, 10)
             winreg.SetValueEx(k, "SystemResponsiveness", 0, winreg.REG_DWORD, 20)
-        logs.append("✓ Đã khôi phục NetworkThrottlingIndex mặc định.")
+        logs.append("✓ Restored default NetworkThrottlingIndex.")
     except Exception:
         pass
 
@@ -288,14 +283,14 @@ def restore_network_defaults() -> Tuple[bool, List[str]]:
                                 pass
                 except OSError:
                     break
-        logs.append("✓ Đã khôi phục cấu hình Nagle mặc định.")
+        logs.append("✓ Restored default Nagle settings.")
     except Exception:
         pass
 
     adapter = get_active_adapter_name()
     if adapter:
         _run_cmd(["netsh", "interface", "ipv4", "set", "dnsservers", f"name={adapter}", "dhcp"])
-        logs.append(f"✓ Đã khôi phục DNS tự động (DHCP) cho '{adapter}'.")
+        logs.append(f"✓ Restored automatic DHCP DNS on '{adapter}'.")
 
     _run_cmd(["ipconfig", "/flushdns"])
     return True, logs
@@ -303,17 +298,15 @@ def restore_network_defaults() -> Tuple[bool, List[str]]:
 
 def enable_high_performance_power() -> Tuple[bool, str]:
     """Switch Windows power plan to High Performance for faster game loading & CPU boost."""
-    # Standard High Performance GUID on Windows
     hp_guid = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
     code, _ = _run_cmd(["powercfg", "/setactive", hp_guid])
     if code == 0:
-        return True, "Đã bật chế độ nguồn High Performance (tăng tốc load game & CPU)."
-    # Fallback: duplicate High Performance scheme if hidden on modern standby laptops
+        return True, "Enabled High Performance power plan (faster CPU & game loading)."
     _run_cmd(["powercfg", "-duplicatescheme", hp_guid])
     code2, _ = _run_cmd(["powercfg", "/setactive", hp_guid])
     if code2 == 0:
-        return True, "Đã kích hoạt chế độ nguồn High Performance."
-    return False, "Máy dùng chế độ Modern Standby nên Windows giữ Balanced (vẫn an toàn)."
+        return True, "Activated High Performance power plan."
+    return False, "Modern Standby system keeps Balanced plan (safe default)."
 
 
 def boost_running_game_processes() -> Tuple[int, List[str]]:

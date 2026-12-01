@@ -9,8 +9,9 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import List, Dict, Any
 
-APP_NAME = "GEI VPN"
-APP_VERSION = "1.0.1"
+APP_NAME = "Miku VPN"
+APP_VERSION = "1.1.0"
+GITHUB_REPO = "MikuNoPro/miku-vpn"
 TARGET_PING_MS = 75
 
 if getattr(sys, "frozen", False):
@@ -74,6 +75,13 @@ DOH_PROVIDERS: Dict[str, Dict[str, str]] = {
         "path": "/dns-query",
         "region": "SG / HK Anycast",
     },
+    "adguard": {
+        "name": "AdGuard Ad-Block DoH (94.140.14.14)",
+        "host": "94.140.14.14",
+        "sni": "dns.adguard-dns.com",
+        "path": "/dns-query",
+        "region": "Ad & Tracker Blocker",
+    },
 }
 
 # Gaming & Valve SEA/VN nodes for real-time <75ms ping monitoring and routing
@@ -85,7 +93,7 @@ DEFAULT_GAMING_NODES: List[Dict[str, Any]] = [
         "host": "1.1.1.1",
         "port": 443,
         "type": "direct_dpi",
-        "note": "Tối ưu thấp nhất tại VN (~15-45ms)",
+        "note": "Lowest local latency in VN (~15-45ms)",
     },
     {
         "id": "warp-anycast",
@@ -105,7 +113,7 @@ DEFAULT_GAMING_NODES: List[Dict[str, Any]] = [
         "host": "8.8.8.8",
         "port": 443,
         "type": "gaming_relay",
-        "note": "Định tuyến quốc tế Singapore (~25-50ms)",
+        "note": "Singapore international route (~25-50ms)",
     },
     {
         "id": "sg-aws-sea",
@@ -114,7 +122,7 @@ DEFAULT_GAMING_NODES: List[Dict[str, Any]] = [
         "host": "dynamodb.ap-southeast-1.amazonaws.com",
         "port": 443,
         "type": "gaming_relay",
-        "note": "Cụm máy chủ game SEA Singapore (~30-55ms)",
+        "note": "SEA Singapore game cluster (~30-55ms)",
     },
     {
         "id": "hk-aws-east",
@@ -123,7 +131,7 @@ DEFAULT_GAMING_NODES: List[Dict[str, Any]] = [
         "host": "dynamodb.ap-east-1.amazonaws.com",
         "port": 443,
         "type": "gaming_relay",
-        "note": "Cụm máy chủ Gaming Hong Kong (~25-55ms)",
+        "note": "Hong Kong gaming cluster (~25-55ms)",
     },
     {
         "id": "jp-aws-tokyo",
@@ -132,7 +140,7 @@ DEFAULT_GAMING_NODES: List[Dict[str, Any]] = [
         "host": "dynamodb.ap-northeast-1.amazonaws.com",
         "port": 443,
         "type": "gaming_relay",
-        "note": "Cụm máy chủ Đông Á Tokyo (~60-85ms)",
+        "note": "East Asia Tokyo cluster (~60-85ms)",
     },
 ]
 
@@ -157,13 +165,26 @@ class AppConfig:
     # Gaming ping target
     target_ping_ms: int = TARGET_PING_MS
     selected_node_id: str = "auto"
+    selected_country: str = "VN"
     auto_select_fastest: bool = True
     # Custom domains
     bypass_domains: List[str] = field(default_factory=lambda: list(DEFAULT_BYPASS_DOMAINS))
-    # Custom server URI (WireGuard / VLESS / Shadowsocks) for Full-Tunnel mode
+    # Custom server URI (WireGuard / VLESS / Shadowsocks / SOCKS5 / HTTP) for Full-Tunnel or Country IP
     custom_server_uri: str = ""
+    # Stored custom country relays: [{"country_code": "JP", "uri": "socks5://..."}]
+    custom_country_relays: List[Dict[str, str]] = field(default_factory=list)
     # Stored WARP credentials (auto-registered if user uses WARP Full-Tunnel)
     warp_config: Dict[str, Any] = field(default_factory=dict)
+    # v1.1.0 Automation & Personalization
+    auto_game_detect: bool = True
+    auto_game_switch_vn: bool = True
+    minimize_to_tray: bool = True
+    start_with_windows: bool = False
+    global_hotkey_enabled: bool = True
+    adblock_doh_enabled: bool = False
+    custom_wallpaper_path: str = ""
+    bg_blur_radius: float = 1.4
+    bg_overlay_alpha: float = 0.46
 
     @classmethod
     def load(cls) -> "AppConfig":
